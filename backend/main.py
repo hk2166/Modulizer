@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
@@ -10,17 +12,20 @@ from backend.core.logger import logger
 from backend.core.settings import init_runtime_config
 
 
-app = FastAPI(title="VoiceForge API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: detect hardware and set runtime flags.
+    config = init_runtime_config()
+    logger.info(f"Runtime config: low_vram_mode={config.low_vram_mode}, cuda={config.cuda_available}")
+    yield
+    # Shutdown: nothing to clean up currently.
+
+
+app = FastAPI(title="VoiceForge API", lifespan=lifespan)
 
 app.include_router(inference_router)
 app.include_router(projects_router)
 app.include_router(jobs_router)
-
-
-@app.on_event('startup')
-async def startup():
-    config = init_runtime_config()
-    logger.info(f"Runtime config: low_vram_mode={config.low_vram_mode}, cuda={config.cuda_available}")
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)

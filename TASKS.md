@@ -53,7 +53,7 @@ Goal: backend skeleton runs, XTTS inference works end-to-end via API.
 - [x] **(P0)** Fix CUDA/torchaudio mismatch (libcudart.so.13) — picked CPU build
 - [x] **(P1)** Wire `low_vram_mode` from `hardware.py` into a runtime config flag
 - [x] **(P2)** Update `.gitignore` (pycache, data/cache, data/temp, models, .env)
-- [ ] **(P1)** Add `pytest` smoke tests for `/health`, `/system`, `/tts`
+- [x] **(P1)** Add `pytest` smoke tests for `/health`, `/system`, `/tts` (+ project lifecycle, jobs, models/status; validator unit tests) — `backend/tests/`
 - [x] **(P1)** **User data directory helper** — `get_user_data_dir()` returns `%APPDATA%/VoiceForge` on Windows, `~/Library/Application Support/VoiceForge` on macOS, `~/.local/share/voiceforge` on Linux. Replace all uses of `DATA_DIR` with this. Cheap now, painful later.
 - [x] **(P2)** Regenerate `requirements-lock.txt` from a clean venv (current lock has ROS 2 packages from dev machine)
 
@@ -208,10 +208,10 @@ Goal: one-click Windows .exe install. User opens app, records, hears their voice
 - [x] **(P2)** Health-check loop on the frontend so UI shows "starting up..." until backend is ready
 
 ### Bundling
-    
+
 - [x] **(P1)** Decide bundling: Tauri shell + sidecar Python backend (PyInstaller or shiv)
 - [ ] **(P1)** Package Python runtime + deps as sidecar binary
-- [ ] **(P2)** **Strip dev-only deps** before bundle (current `requirements-lock.txt` has ROS 2 noise — needs clean regen)
+- [x] **(P2)** **Strip dev-only deps** before bundle — `requirements-lock.txt` verified clean (no ROS 2 noise); dev/test deps split into `requirements-dev.txt`
 - [ ] **(P2)** Bundle FFmpeg statically (or drop it — librosa pipeline doesn't need it)
 
 ### First-run experience
@@ -225,22 +225,7 @@ Goal: one-click Windows .exe install. User opens app, records, hears their voice
 
 ### Distribution
 
-- [ ] **(P1)** Replace Gradio UI with Tauri + web frontend (React/Svelte/etc.)
-- [ ] **(P2)** **Strip dev-only deps** before bundle (current `requirements-lock.txt` has ROS 2 noise — needs clean regen)
-- [ ] **(P2)** Bundle FFmpeg statically (or drop it — librosa pipeline doesn't need it)
-
-### First-run experience
-
-- [ ] **(P1)** Model download with progress + resumability:
-  - [ ] **(P1)** XTTS v2 (~2 GB)
-  - [ ] **(P2)** Whisper base (~150 MB) — only if Voice Profile is used
-  - [ ] **(P1)** Clear copy: "Downloading voice engine (one-time, ~2 GB)..."
-- [x] **(P1)** Models stored in user data dir, not next to the .exe
-- [ ] **(P2)** Resume on interruption (network drop, app crash mid-download)
-
-### Distribution
-
-- [ ] **(P1)** Replace Gradio UI with Tauri + web frontend (React/Svelte/etc.)
+- [ ] **(P1)** Replace Gradio UI with Tauri + web frontend (React/Svelte/etc.) — deferred; Gradio wrapped in Tauri webview ships first
 - [ ] **(P3)** Code-signing for Windows / macOS (post-MVP)
 - [ ] **(P3)** Auto-update channel (post-MVP)
 
@@ -260,7 +245,7 @@ Goal: one-click Windows .exe install. User opens app, records, hears their voice
 
 ### Quality
 
-- [ ] **(P1)** Test suite: unit (audio validator, preprocessor) + integration (API smoke tests)
+- [x] **(P1)** Test suite: unit (audio validator) + integration (API smoke tests) — 21 tests, isolated temp data dir, model patched out of `/tts`
 - [ ] **(P2)** CI: lint + test on push (later)
 - [ ] **(P2)** README: install, run, troubleshoot (CUDA, FFmpeg, antivirus false positives)
 
