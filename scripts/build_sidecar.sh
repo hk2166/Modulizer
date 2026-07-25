@@ -24,6 +24,26 @@ source "$REPO_ROOT/venv/bin/activate"
 
 command -v pyinstaller >/dev/null 2>&1 || fail "pyinstaller not found. Run: pip install pyinstaller==6.11.0"
 
+# ── Preflight: PyInstaller needs the Python SHARED library ─────────
+# A -minimal / statically-built Python (no libpython3.X.so) makes PyInstaller
+# fail deep in Analysis with PythonLibraryNotFoundError. Catch it early with a
+# clear fix instead. Must match the EXACT version (e.g. libpython3.11.so, not
+# the system's default 3.10).
+PYVER=$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+if ! python -c "
+import sysconfig, glob, os, sys
+libdir = sysconfig.get_config_var('LIBDIR') or ''
+patt = os.path.join(libdir, 'libpython${PYVER}.so*')
+sys.exit(0 if glob.glob(patt) else 1)
+" 2>/dev/null; then
+    if ! /sbin/ldconfig -p 2>/dev/null | grep -q "libpython${PYVER}.so"; then
+        fail "Python shared library (libpython${PYVER}.so) not found.
+    PyInstaller can't bundle the interpreter without it.
+    On Debian/Ubuntu:  sudo apt-get install -y libpython${PYVER}
+    (your Python appears to be a '-minimal' build that omits the shared lib)."
+    fi
+fi
+
 # ── Build ──────────────────────────────────────────────────────────
 info "Building Python sidecar…"
 pyinstaller voiceforge.spec \
