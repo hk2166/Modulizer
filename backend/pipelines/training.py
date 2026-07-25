@@ -954,16 +954,35 @@ def _synthesize_validation_sample(
             logger.warning("_synthesize_validation_sample: no xtts on trainer.model")
             return None
 
+        import numpy as np
+        import soundfile as sf
         import torch
+
+        # NOTE: `Xtts` has no `tts_to_file` — that method lives on the
+        # high-level TTS.api wrapper, not the raw model. The raw model
+        # exposes `full_inference(text, ref_audio_path, language)` which
+        # returns {"wav": np.ndarray}. Calling the wrong method previously
+        # made this function fail silently on every round.
+        was_training = xtts.training
         xtts.eval()
-        with torch.no_grad():
-            xtts.tts_to_file(
-                text=text,
-                speaker_wav=ref_clip,
-                language=language,
-                file_path=str(out_path),
-            )
-        xtts.train()
+        try:
+            with torch.no_grad():
+                out = xtts.full_inference(
+                    text=text,
+                    ref_audio_path=ref_clip,
+                    language=language,
+                )
+            wav = out["wav"] if isinstance(out, dict) else out
+            if hasattr(wav, "detach"):
+                wav = wav.detach().cpu().numpy()
+            wav = np.asarray(wav).squeeze()
+            # XTTS synthesises at 24 kHz via the HiFi-GAN decoder.
+            sf.write(str(out_path), wav, 24000)
+        finally:
+            # Always restore train mode, even if synthesis raised, or the
+            # remaining rounds would silently train in eval mode (no dropout).
+            if was_training:
+                xtts.train()
 
         logger.info(f"validation sample: epoch {epoch} → {out_path.name}")
         return str(out_path.resolve())

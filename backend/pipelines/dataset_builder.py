@@ -80,6 +80,12 @@ from backend.core.settings import DATA_DIR
 # ── Configuration ─────────────────────────────────────────────────
 DEFAULT_EVAL_FRACTION = 0.05    # 5% of clips held back for evaluation
 MIN_TRANSCRIPT_WORDS = 2        # Below this, the transcript is probably wrong
+# Whisper confidence gates. A wrong transcript actively harms the fine-tune
+# (it teaches text→audio pairings that aren't real), so we'd rather drop the
+# clip. avg_logprob for clean speech sits around -0.2..-0.5; below -1.0 the
+# transcript is usually unreliable.
+MIN_AVG_LOGPROB = -1.0
+MAX_NO_SPEECH_PROB = 0.6
 MIN_AUDIO_SECONDS = 1.0         # Reject anything shorter — training waste
 MAX_AUDIO_SECONDS = 30.0        # XTTS reference cap; longer = wasted samples
 SPEAKER_NAME_DEFAULT = "voiceforge"   # Single-speaker datasets use a fixed name
@@ -343,6 +349,25 @@ def _get_transcript(
     text = result.transcribed_text.strip()
     if not text:
         return None, False
+
+    # ── Confidence gate ───────────────────────────────────────────
+    # A wrong transcript is worse than a missing clip: it teaches the model
+    # to map the wrong text to this audio, which shows up later as
+    # mispronunciation and garbled words. Drop clips Whisper wasn't
+    # confident about rather than poisoning the dataset with them.
+    if result.no_speech_prob > MAX_NO_SPEECH_PROB:
+        logger.info(
+            f"dataset_builder: dropping {clip_id} — likely no speech "
+            f"(no_speech_prob={result.no_speech_prob:.2f})"
+        )
+        return None, False
+    if result.avg_logprob < MIN_AVG_LOGPROB:
+        logger.info(
+            f"dataset_builder: dropping {clip_id} — low transcript confidence "
+            f"(avg_logprob={result.avg_logprob:.2f} < {MIN_AVG_LOGPROB})"
+        )
+        return None, False
+
     return text, True
 
 

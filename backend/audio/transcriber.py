@@ -180,6 +180,15 @@ class TranscriptionResult:
     passed: bool                    # True if match_score >= MIN_MATCH_SCORE
     language: str                   # Detected language code (e.g. "en")
     message: str                    # User-friendly feedback
+    # ── Whisper's own confidence signals ──────────────────────────
+    # avg_logprob: mean token log-probability across segments. Whisper's
+    #   own notion of "how sure am I". Typical good speech ≈ -0.2 to -0.5;
+    #   below about -1.0 the transcript is usually garbage.
+    # no_speech_prob: probability the audio contains no speech at all.
+    # These let the dataset builder drop clips whose transcript would
+    # teach the model wrong text→audio pairings.
+    avg_logprob: float = 0.0
+    no_speech_prob: float = 0.0
 
 
 def transcribe_clip(
@@ -214,8 +223,20 @@ def transcribe_clip(
             vad_filter=True,
             beam_size=5,            # Higher = more accurate, slower
         )
-        # Join all segment texts into one string
-        transcribed_text = " ".join(seg.text.strip() for seg in segments)
+        # Consume the lazy iterator once, keeping the confidence fields.
+        seg_list = list(segments)
+        transcribed_text = " ".join(seg.text.strip() for seg in seg_list)
+        # Duration-weighted mean logprob is more honest than a plain mean
+        # when segment lengths vary a lot.
+        if seg_list:
+            total_dur = sum(max(0.0, s.end - s.start) for s in seg_list) or 1.0
+            avg_logprob = sum(
+                getattr(s, "avg_logprob", 0.0) * max(0.0, s.end - s.start)
+                for s in seg_list
+            ) / total_dur
+            no_speech_prob = max(getattr(s, "no_speech_prob", 0.0) for s in seg_list)
+        else:
+            avg_logprob, no_speech_prob = -10.0, 1.0
     except Exception as e:
         logger.error(f"Transcription failed for {audio_path.name}: {e}")
         return TranscriptionResult(
@@ -225,6 +246,8 @@ def transcribe_clip(
             passed=False,
             language=language,
             message="We had trouble understanding that recording. Please try again.",
+            avg_logprob=-10.0,
+            no_speech_prob=1.0,
         )
 
     logger.info(f"Transcribed: '{transcribed_text[:80]}...'")
@@ -247,6 +270,8 @@ def transcribe_clip(
         passed=passed,
         language=info.language,
         message=message,
+        avg_logprob=round(avg_logprob, 3),
+        no_speech_prob=round(no_speech_prob, 3),
     )
 
 
