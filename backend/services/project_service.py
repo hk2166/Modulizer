@@ -98,3 +98,60 @@ def get_reference_clip(project_id: str) -> str | None:
     if not clips:
         return None
     return str(clips[0].resolve())
+
+
+def get_reference_clips(
+    project_id: str,
+    max_clips: int = 3,
+    max_total_s: float = 30.0,
+) -> list[str]:
+    """
+    Return up to `max_clips` reference clips for synthesis, best first.
+
+    XTTS averages the speaker embedding across all reference clips it's
+    given, so conditioning on several clips yields a noticeably more
+    stable and accurate clone than a single clip — especially when clips
+    vary in delivery. The golden clip (see get_reference_clip) always
+    comes first; the rest are the longest remaining processed clips,
+    capped so total reference audio stays within `max_total_s` (XTTS only
+    conditions on the first ~30 s anyway — more is wasted compute).
+
+    Returns [] when the project has no usable processed clips.
+    """
+    import soundfile as sf
+
+    primary = get_reference_clip(project_id)
+    if primary is None:
+        return []
+
+    processed_dir = DATA_DIR / "projects" / project_id / "processed"
+
+    def _duration(path: Path) -> float:
+        try:
+            info = sf.info(str(path))
+            return info.frames / info.samplerate
+        except Exception:
+            return 0.0
+
+    refs = [primary]
+    total_s = _duration(Path(primary))
+
+    others = [
+        p for p in processed_dir.glob("*.wav")
+        if str(p.resolve()) != primary
+    ]
+    # Longest first — longer clips carry more speaker information.
+    for clip in sorted(others, key=_duration, reverse=True):
+        if len(refs) >= max_clips:
+            break
+        dur = _duration(clip)
+        if dur <= 0.0 or total_s + dur > max_total_s:
+            continue
+        refs.append(str(clip.resolve()))
+        total_s += dur
+
+    logger.info(
+        f"Selected {len(refs)} reference clip(s) for {project_id} "
+        f"({total_s:.1f}s total)"
+    )
+    return refs

@@ -9,7 +9,8 @@ router = APIRouter()
 
 class TTSRequest(BaseModel):
     text: str
-    speaker_wav: str | None = None
+    # One reference clip, or a list — multiple refs give a more stable clone.
+    speaker_wav: str | list[str] | None = None
     language: str = "en"
 
 

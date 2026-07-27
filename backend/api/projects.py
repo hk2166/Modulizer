@@ -16,7 +16,12 @@ from backend.audio.importer import import_recording
 
 from backend.core.settings import DATA_DIR
 
-from backend.services.project_service import create_project, get_project, get_reference_clip
+from backend.services.project_service import (
+    create_project,
+    get_project,
+    get_reference_clip,
+    get_reference_clips,
+)
 from backend.services.inference_service import generate_speech
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -244,11 +249,12 @@ def synthesize(project_id: str, req: SynthesizeRequest):
                 detail="Voice profile is incomplete — config.json is missing.",
             )
 
-        # We still need a reference clip for speaker conditioning even with
+        # We still need reference clips for speaker conditioning even with
         # the fine-tuned model. The profile captures the voice's style;
-        # the reference clip anchors the speaker identity.
-        reference = get_reference_clip(project_id)
-        if reference is None:
+        # the reference clips anchor the speaker identity. Several clips
+        # average into a more stable identity than one.
+        references = get_reference_clips(project_id)
+        if not references:
             raise HTTPException(
                 status_code=422,
                 detail="No processed clips found. Upload and preprocess a recording first.",
@@ -260,7 +266,7 @@ def synthesize(project_id: str, req: SynthesizeRequest):
                 output_path=output_path,
                 checkpoint_path=str(checkpoint),
                 config_path=str(config_path),
-                speaker_wav=reference,
+                speaker_wav=references,
                 language=req.language,
                 params=params,
             )
@@ -275,8 +281,10 @@ def synthesize(project_id: str, req: SynthesizeRequest):
         }
 
     # ── Quick Clone path: reference-clip voice cloning ──────────────
-    reference = get_reference_clip(project_id)
-    if reference is None:
+    # Multiple references (golden clip + longest others) average into a
+    # more stable speaker embedding than any single clip.
+    references = get_reference_clips(project_id)
+    if not references:
         raise HTTPException(
             status_code=422,
             detail="No processed clips found. Upload and preprocess a recording first.",
@@ -284,17 +292,17 @@ def synthesize(project_id: str, req: SynthesizeRequest):
 
     if req.clean_reference:
         try:
-            reference_for_synth = get_or_clean_reference(project_id, reference)
+            references = [
+                get_or_clean_reference(project_id, ref) for ref in references
+            ]
         except ValueError as e:
             raise HTTPException(status_code=500, detail=str(e))
-    else:
-        reference_for_synth = reference
 
     try:
         result_path = generate_speech(
             text=req.text,
             output_path=output_path,
-            speaker_wav=reference_for_synth,
+            speaker_wav=references,
             language=req.language,
             params=params,
         )
@@ -304,7 +312,8 @@ def synthesize(project_id: str, req: SynthesizeRequest):
     return {
         "output": result_path,
         "mode": "quick_clone",
-        "reference_clip": reference_for_synth,
+        "reference_clip": references[0],
+        "reference_clips": references,
         "language": req.language,
         "cleaned_reference": req.clean_reference,
     }

@@ -154,19 +154,73 @@ def _split_text(text: str, language: str) -> list[str]:
         return [text]
 
 
+# ── Chunk joining ─────────────────────────────────────────────────────────
+# Raw np.concatenate of per-chunk wavs produces audible clicks at the seams
+# (waveforms rarely meet at a zero crossing) and unnatural pacing (XTTS pads
+# chunk edges with variable amounts of silence). Instead we trim each chunk's
+# edge silence, apply a short fade at the joined edges, and insert a fixed
+# pause so multi-chunk output paces like natural sentence breaks.
+_CHUNK_GAP_S = 0.15    # silence inserted between chunks (sentence-break pause)
+_EDGE_FADE_S = 0.02    # linear fade at each joined edge — kills click artifacts
+_EDGE_TRIM_DB = 45.0   # threshold below peak for edge-silence trimming
+                       # (conservative: only cuts true dead air, not breaths)
+
+
+def _join_segments(segments: list[np.ndarray], sr: int) -> np.ndarray:
+    """
+    Join synthesized chunks into one waveform with clean seams.
+
+    Per segment: trim leading/trailing silence, fade the edges in/out.
+    Between segments: a fixed _CHUNK_GAP_S pause.
+    """
+    import librosa
+
+    fade_len = int(_EDGE_FADE_S * sr)
+    gap = np.zeros(int(_CHUNK_GAP_S * sr), dtype=np.float32)
+
+    cleaned: list[np.ndarray] = []
+    for seg in segments:
+        seg = np.array(seg, dtype=np.float32)  # own the memory before in-place fades
+        if seg.size == 0:
+            continue
+        trimmed, _ = librosa.effects.trim(seg, top_db=_EDGE_TRIM_DB)
+        if trimmed.size:
+            seg = np.array(trimmed)
+        n = min(fade_len, seg.size // 2)
+        if n > 0:
+            ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
+            seg[:n] *= ramp
+            seg[-n:] *= ramp[::-1]
+        cleaned.append(seg)
+
+    if not cleaned:
+        return np.zeros(0, dtype=np.float32)
+    if len(cleaned) == 1:
+        return cleaned[0]
+
+    joined: list[np.ndarray] = [cleaned[0]]
+    for seg in cleaned[1:]:
+        joined.append(gap)
+        joined.append(seg)
+    return np.concatenate(joined)
+
+
 def _synth_chunks(
     model,
     chunks: list[str],
     output_file: Path,
     *,
-    speaker_wav: str | None = None,
+    speaker_wav: str | list[str] | None = None,
     speaker: str | None = None,
     language: str = "en",
     params: SynthesisParams | None = None,
 ) -> None:
     """
     Synthesise one or more text chunks and write the result to output_file.
-    Single chunks are written directly; multiple chunks are concatenated.
+    Single chunks are written directly; multiple chunks are joined with
+    edge trimming, fades, and a natural inter-chunk pause.
+    `speaker_wav` may be a list of reference clips — XTTS averages the
+    speaker embedding across them, which stabilises the cloned identity.
     `params` carries speed / temperature / penalties; defaults if None.
     """
     tuning = (params or SynthesisParams()).as_kwargs()
@@ -203,7 +257,7 @@ def _synth_chunks(
             if sr is None:
                 sr = file_sr
 
-    combined = np.concatenate(segments)
+    combined = _join_segments(segments, sr)
     sf.write(str(output_file), combined, sr)
 
 
@@ -259,7 +313,7 @@ def load_model() -> TTS:
 def generate_speech(
     text: str,
     output_path: str,
-    speaker_wav: str | None = None,
+    speaker_wav: str | list[str] | None = None,
     speaker: str | None = None,
     language: str = "en",
     params: SynthesisParams | None = None,
@@ -274,7 +328,10 @@ def generate_speech(
     Args:
         text:         Input text to synthesize.
         output_path:  Path to save the output .wav file.
-        speaker_wav:  Path to reference audio for voice cloning (preferred).
+        speaker_wav:  Reference audio for voice cloning (preferred). May be a
+                      single path or a list of paths — multiple references
+                      average the speaker embedding and give a more stable,
+                      more accurate clone.
         speaker:      Built-in speaker name (fallback when no reference audio).
         language:     BCP-47 language code, defaults to 'en'.
         params:       Synthesis tuning (speed, temperature, penalties).
@@ -310,18 +367,20 @@ def generate_speech(
 
         if speaker_wav:
             # Primary path — voice cloning
-            ref = Path(speaker_wav)
-            if not ref.exists():
-                raise ValueError(f"Reference audio not found: {speaker_wav}")
+            refs = [speaker_wav] if isinstance(speaker_wav, str) else list(speaker_wav)
+            for r in refs:
+                if not Path(r).exists():
+                    raise ValueError(f"Reference audio not found: {r}")
 
             chunks = _split_text(text, language)
             logger.info(
-                f"Voice cloning from reference: {ref.name} "
+                f"Voice cloning from {len(refs)} reference clip(s): "
+                f"{', '.join(Path(r).name for r in refs)} "
                 f"({len(chunks)} chunk{'s' if len(chunks) != 1 else ''})"
             )
             _synth_chunks(
                 model, chunks, output_file,
-                speaker_wav=str(ref),
+                speaker_wav=[str(Path(r)) for r in refs],
                 language=language,
                 params=params,
             )
@@ -365,7 +424,7 @@ def generate_speech_from_checkpoint(
     output_path: str,
     checkpoint_path: str,
     config_path: str,
-    speaker_wav: str,
+    speaker_wav: str | list[str],
     language: str = "en",
     params: SynthesisParams | None = None,
 ) -> str:
@@ -381,7 +440,8 @@ def generate_speech_from_checkpoint(
         output_path:     Path to save the output .wav.
         checkpoint_path: Path to best_model.pth (or any checkpoint .pth).
         config_path:     Path to config.json in the same run directory.
-        speaker_wav:     Reference clip for speaker conditioning.
+        speaker_wav:     Reference clip(s) for speaker conditioning — a path
+                         or list of paths (multiple refs stabilise identity).
         language:        BCP-47 language code.
 
     Returns:
@@ -398,9 +458,10 @@ def generate_speech_from_checkpoint(
 
         from backend.audio.text_cleaners import get_cleaners
 
-        ref = _Path(speaker_wav)
-        if not ref.exists():
-            raise ValueError(f"Reference audio not found: {speaker_wav}")
+        refs = [speaker_wav] if isinstance(speaker_wav, str) else list(speaker_wav)
+        for r in refs:
+            if not _Path(r).exists():
+                raise ValueError(f"Reference audio not found: {r}")
 
         out = _Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -417,7 +478,7 @@ def generate_speech_from_checkpoint(
 
         logger.info(
             f"Voice Profile synthesis: checkpoint={_Path(checkpoint_path).name}, "
-            f"ref={ref.name}"
+            f"refs={', '.join(_Path(r).name for r in refs)}"
         )
 
         # Apply text normalization same as the base-model path.
@@ -425,33 +486,50 @@ def generate_speech_from_checkpoint(
         if cleaner:
             text = cleaner(text)
 
-        # Compute conditioning latents from the reference clip.
+        # Compute conditioning latents from the reference clip(s). Use the
+        # run config's conditioning settings — the method's own defaults
+        # (gpt_cond_len=6) condition on far less audio than the config
+        # (12 s+) and audibly weaken the cloned identity.
         gpt_cond_latent, speaker_embedding = model.get_conditioning_latents(
-            audio_path=str(ref)
+            audio_path=[str(r) for r in refs],
+            gpt_cond_len=getattr(config, "gpt_cond_len", 12),
+            gpt_cond_chunk_len=getattr(config, "gpt_cond_chunk_len", 4),
+            max_ref_length=getattr(config, "max_ref_len", 10),
+            sound_norm_refs=getattr(config, "sound_norm_refs", False),
         )
 
-        # Inference.
+        # Inference — chunked, same as the base-model path, so long text
+        # doesn't blow past XTTS's 400-token-per-call limit.
         params = params or SynthesisParams()
-        out_dict = model.inference(
-            text=text,
-            language=language,
-            gpt_cond_latent=gpt_cond_latent,
-            speaker_embedding=speaker_embedding,
-            temperature=params.temperature,
-            length_penalty=params.length_penalty,
-            repetition_penalty=params.repetition_penalty,
-            top_k=params.top_k,
-            top_p=params.top_p,
-            speed=params.speed,
-        )
+        chunks = _split_text(text, language)
+        segments = []
+        for chunk in chunks:
+            out_dict = model.inference(
+                text=chunk,
+                language=language,
+                gpt_cond_latent=gpt_cond_latent,
+                speaker_embedding=speaker_embedding,
+                temperature=params.temperature,
+                length_penalty=params.length_penalty,
+                repetition_penalty=params.repetition_penalty,
+                top_k=params.top_k,
+                top_p=params.top_p,
+                speed=params.speed,
+            )
+            wav = out_dict.get("wav")
+            if wav is None:
+                wav = out_dict.get("audio")
+            if wav is None:
+                raise ValueError("Model returned no audio data.")
+            if hasattr(wav, "detach"):  # torch tensor → numpy
+                wav = wav.detach().cpu().numpy()
+            segments.append(np.asarray(wav, dtype=np.float32))
 
-        import soundfile as sf
-        import numpy as np
-        wav = out_dict.get("wav") or out_dict.get("audio")
-        if wav is None:
+        sample_rate = config.audio.output_sample_rate
+        combined = _join_segments(segments, sample_rate)
+        if combined.size == 0:
             raise ValueError("Model returned no audio data.")
-        wav_np = np.array(wav, dtype=np.float32)
-        sf.write(str(out), wav_np, config.audio.output_sample_rate)
+        sf.write(str(out), combined, sample_rate)
 
         logger.info(f"Voice Profile speech generated: {out}")
         return str(out.resolve())
