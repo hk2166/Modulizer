@@ -3,12 +3,14 @@
 use serde::Deserialize;
 use std::{
     fs,
+    io::{BufRead, BufReader, Read},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Mutex,
 };
 use tauri::{Manager, State};
-use tauri_plugin_shell::ShellExt;
+use tauri_plugin_log::log;
+use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 
 #[derive(Default)]
 struct BackendState {
@@ -67,6 +69,45 @@ fn frontend_url(state: State<'_, BackendState>) -> Result<String, String> {
         .ok_or_else(|| "Frontend port not published yet".to_string())
 }
 
+/// Read a child's output line by line and forward it to the app log.
+///
+/// The sidecar's stdout/stderr are pipes; if nobody reads them, the OS pipe
+/// buffer (~64 KB) fills and the Python process blocks on its next print.
+/// Bytes are decoded lossily so a non-UTF-8 line can't stop the draining.
+fn forward_output<R: Read + Send + 'static>(reader: R, stream: &'static str) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => log::info!(
+                    target: "sidecar",
+                    "[{stream}] {}",
+                    String::from_utf8_lossy(&buf).trim_end()
+                ),
+            }
+        }
+    });
+}
+
+/// Spawn a std child with its output drained into the log.
+fn spawn_drained(mut command: Command) -> std::io::Result<Child> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(stdout) = child.stdout.take() {
+        forward_output(stdout, "stdout");
+    }
+    if let Some(stderr) = child.stderr.take() {
+        forward_output(stderr, "stderr");
+    }
+    Ok(child)
+}
+
 fn start_backend(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let state = app.state::<BackendState>();
     let app_data_dir = app.path().app_data_dir()?;
@@ -78,14 +119,11 @@ fn start_backend(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     *state.port_file.lock().expect("backend port file lock poisoned") = Some(port_file.clone());
 
     let child = if let Ok(path) = std::env::var("VOICEFORGE_SIDECAR_PATH") {
-        let child = Command::new(path)
+        let mut command = Command::new(path);
+        command
             .env("VOICEFORGE_PORT_FILE", &port_file)
-            .env("VOICEFORGE_BACKEND_PORT", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        BackendChild::Std(child)
+            .env("VOICEFORGE_BACKEND_PORT", "0");
+        BackendChild::Std(spawn_drained(command)?)
     } else if cfg!(debug_assertions) {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -97,24 +135,47 @@ fn start_backend(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             PathBuf::from("python3")
         };
-        let child = Command::new(python)
+        let mut command = Command::new(python);
+        command
             .arg("-m")
             .arg("backend.sidecar")
             .current_dir(repo_root)
             .env("VOICEFORGE_PORT_FILE", &port_file)
-            .env("VOICEFORGE_BACKEND_PORT", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        BackendChild::Std(child)
+            .env("VOICEFORGE_BACKEND_PORT", "0");
+        BackendChild::Std(spawn_drained(command)?)
     } else {
-        let (_rx, child) = app
+        let (mut rx, child) = app
             .shell()
             .sidecar("voiceforge-sidecar")?
             .env("VOICEFORGE_PORT_FILE", port_file)
             .env("VOICEFORGE_BACKEND_PORT", "0")
             .spawn()?;
+        // Forward the sidecar's output to the app log so backend and Gradio
+        // errors in a packaged build are visible instead of silently dropped.
+        tauri::async_runtime::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    CommandEvent::Stdout(line) => log::info!(
+                        target: "sidecar",
+                        "[stdout] {}",
+                        String::from_utf8_lossy(&line).trim_end()
+                    ),
+                    CommandEvent::Stderr(line) => log::info!(
+                        target: "sidecar",
+                        "[stderr] {}",
+                        String::from_utf8_lossy(&line).trim_end()
+                    ),
+                    CommandEvent::Error(err) => log::error!(target: "sidecar", "{err}"),
+                    CommandEvent::Terminated(payload) => log::warn!(
+                        target: "sidecar",
+                        "sidecar exited (code {:?}, signal {:?})",
+                        payload.code,
+                        payload.signal
+                    ),
+                    _ => {}
+                }
+            }
+        });
         BackendChild::Sidecar(child)
     };
 

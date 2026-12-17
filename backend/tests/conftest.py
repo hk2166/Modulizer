@@ -19,6 +19,8 @@ from pathlib import Path
 # ── Redirect all app data to a throwaway dir BEFORE importing backend ──
 _TMP_DATA = Path(tempfile.mkdtemp(prefix="voiceforge-test-"))
 os.environ["XDG_DATA_HOME"] = str(_TMP_DATA)
+# XDG_DATA_HOME is only honoured on Linux; this override works on every OS.
+os.environ["VOICEFORGE_DATA_DIR"] = str(_TMP_DATA / "voiceforge")
 os.environ.pop("VOICEFORGE_DEV", None)  # don't use the repo's data/ folder
 
 import numpy as np  # noqa: E402

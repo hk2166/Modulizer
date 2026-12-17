@@ -775,7 +775,7 @@ def run_training(
         # Release VRAM before returning — otherwise the failed run's tensors
         # keep the GPU full and the next attempt (or Quick Clone) OOMs.
         _oom = "out of memory" in str(e).lower()
-        del trainer, model
+        trainer = model = None  # drop the references so the GPU memory can be freed
         _free_cuda_memory()
         return TrainingResult(
             success=False,
@@ -791,11 +791,15 @@ def run_training(
         )
 
     # ── 7. Locate checkpoints + return ────────────────────────────
-    best, last = _find_checkpoints(Path(trainer.output_path))
+    run_output_path = str(trainer.output_path)
+    epochs_run = getattr(trainer, "epochs_done", 0)
+    total_steps = getattr(trainer, "total_steps_done", 0)
+    best, last = _find_checkpoints(Path(run_output_path))
 
     # Release VRAM now that training is done — the model + optimizer are no
-    # longer needed and would otherwise sit on the GPU until GC.
-    del trainer, model
+    # longer needed and would otherwise sit on the GPU until GC. Everything
+    # we need from `trainer` was read above; it must not be touched after this.
+    trainer = model = None
     _free_cuda_memory()
 
     if cancelled:
@@ -807,11 +811,11 @@ def run_training(
     return TrainingResult(
         success=True,
         project_id=project_id,
-        output_dir=str(trainer.output_path),
+        output_dir=run_output_path,
         best_checkpoint=str(best) if best else None,
         last_checkpoint=str(last) if last else None,
-        epochs_run=getattr(trainer, "epochs_done", 0),
-        total_steps=getattr(trainer, "total_steps_done", 0),
+        epochs_run=epochs_run,
+        total_steps=total_steps,
     )
 
 

@@ -14,6 +14,7 @@ from backend.audio.recorder import save_clip, RecorderError, delete_clip, list_c
 from backend.audio.cleaner import get_or_clean_reference
 from backend.audio.importer import import_recording
 
+from backend.core.logger import logger
 from backend.core.settings import DATA_DIR
 
 from backend.services.project_service import (
@@ -650,35 +651,57 @@ async def import_profile(file: UploadFile = File(...)):
         except Exception:
             pass
 
-    # Create a fresh project
-    project = create_project(name=original_name)
-    project_id = project["id"]
-    project_dir = DATA_DIR / "projects" / project_id
-
-    # Extract each recognised path into the new project
+    # Work out every destination BEFORE creating anything. Destinations are
+    # relative to the new project folder; any entry that would land outside
+    # it (zip-slip: "../", absolute paths, drive letters) rejects the whole
+    # file, since exported profiles are meant to be shared between people.
+    planned: list[tuple[str, Path]] = []
     for name in names:
-        p = Path(name)
+        p = Path(name.replace("\\", "/"))
         parts = p.parts
         if not parts:
             continue
         top = parts[0]
 
-        dest: Path | None = None
+        rel: Path | None = None
         if top == "processed" and name.endswith(".wav"):
-            dest = project_dir / "processed" / p.name
+            rel = Path("processed") / p.name
         elif top == "dataset" and p.name == "manifest.json":
-            dest = project_dir / "dataset" / "manifest.json"
-        elif top == "checkpoints":
-            rel = Path(*parts[1:]) if len(parts) > 1 else Path(p.name)
-            dest = project_dir / "checkpoints" / rel
-        # skip metadata (we wrote our own) and LICENSE.txt
+            rel = Path("dataset") / "manifest.json"
+        elif top == "checkpoints" and not name.endswith("/"):
+            rel = Path("checkpoints", *parts[1:]) if len(parts) > 1 else None
+        # skip metadata (we write our own) and LICENSE.txt
 
-        if dest is None:
+        if rel is None:
             continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(zf.read(name))
+        if rel.is_absolute() or ".." in rel.parts or any(":" in part for part in rel.parts):
+            zf.close()
+            raise HTTPException(
+                status_code=422,
+                detail="That zip has unsafe file paths in it, so it wasn't imported.",
+            )
+        planned.append((name, rel))
 
-    zf.close()
+    # Create a fresh project and extract into it. If anything goes wrong,
+    # remove the half-built project rather than leaving a broken one behind.
+    project = create_project(name=original_name)
+    project_id = project["id"]
+    project_dir = (DATA_DIR / "projects" / project_id).resolve()
+
+    try:
+        for name, rel in planned:
+            dest = (project_dir / rel).resolve()
+            if not dest.is_relative_to(project_dir):  # belt and braces (symlinks)
+                raise ValueError(f"unsafe path in zip: {name}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zf.read(name))
+    except Exception as e:
+        import shutil
+        shutil.rmtree(project_dir, ignore_errors=True)
+        logger.error(f"Profile import failed, rolled back {project_id}: {e}")
+        raise HTTPException(status_code=422, detail="Couldn't import that voice profile zip.")
+    finally:
+        zf.close()
 
     # Re-read and return the created project metadata
     return get_project(project_id)
