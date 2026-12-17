@@ -15,15 +15,41 @@ All functions raise `BackendError` on failure with a user-friendly message.
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from typing import Any
 
 import requests
 
 
-# Where the FastAPI sidecar listens. In Tauri we'll discover this dynamically
-# (random port written to a file by the Python sidecar). For dev, fixed.
-BASE_URL = "http://localhost:8000"
+DEFAULT_BASE_URL = "http://127.0.0.1:8000"
+
+
+def resolve_base_url() -> str:
+    """
+    Where the FastAPI backend listens. In order of preference:
+      1. VOICEFORGE_BACKEND_URL — set by the sidecar (random port) and run.sh.
+      2. The sidecar's port file — covers a standalone `python -m frontend.app`
+         started while a packaged backend is running.
+      3. http://127.0.0.1:8000 — the plain dev default.
+    """
+    url = os.environ.get("VOICEFORGE_BACKEND_URL")
+    if url:
+        return url.rstrip("/")
+
+    try:
+        from backend.runtime import get_backend_port_file
+        data = json.loads(get_backend_port_file().read_text(encoding="utf-8"))
+        if data.get("base_url"):
+            return str(data["base_url"]).rstrip("/")
+    except Exception:
+        pass
+
+    return DEFAULT_BASE_URL
+
+
+BASE_URL = resolve_base_url()
 
 # Conservative timeouts — generation can be slow on CPU
 DEFAULT_TIMEOUT = 30          # short calls (CRUD, status polls)

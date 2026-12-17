@@ -105,7 +105,9 @@ fi
 # ── Frontend ─────────────────────────────────────────────────────────────
 if [[ $RUN_FRONTEND -eq 1 ]]; then
     info "Starting frontend on http://127.0.0.1:${FRONTEND_PORT}"
-    GRADIO_SERVER_PORT="$FRONTEND_PORT" python -m frontend.app &
+    GRADIO_SERVER_PORT="$FRONTEND_PORT" \
+        VOICEFORGE_BACKEND_URL="http://127.0.0.1:${BACKEND_PORT}" \
+        python -m frontend.app &
     PIDS+=("$!")
     ok "Frontend pid=$!"
 fi

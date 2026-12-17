@@ -24,6 +24,12 @@ def get_user_data_dir() -> Path:
     during development (when the env var VOICEFORGE_DEV=1 is set,
     or when running directly from the source tree without packaging).
     """
+    # Explicit override — used by tests so they never touch real user data
+    # (XDG_DATA_HOME alone only redirects on Linux).
+    override = os.environ.get("VOICEFORGE_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+
     # Dev override — keeps data local during development
     if os.environ.get("VOICEFORGE_DEV") == "1":
         return Path(__file__).resolve().parent.parent.parent / "data"

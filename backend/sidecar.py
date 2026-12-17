@@ -75,18 +75,32 @@ async def serve_backend() -> None:
         clear_backend_port_file()
 
 
+FRONTEND_FLAG = "--frontend"
+
+
+def frontend_command() -> list[str]:
+    """Command that starts the Gradio frontend as a child process.
+
+    From source, that's `python -m frontend.app`. In a PyInstaller build,
+    sys.executable is the bundled voiceforge-sidecar itself, which ignores
+    `-m` and would just boot another sidecar. So we re-run ourselves with
+    FRONTEND_FLAG and let main() dispatch to the frontend instead.
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, FRONTEND_FLAG]
+    return [sys.executable, "-m", "frontend.app"]
+
+
 async def serve_frontend() -> None:
     """Launch the Gradio frontend in a subprocess on the chosen free port."""
-    # Determine the Python executable — in a PyInstaller bundle it's sys.executable,
-    # in dev mode it's the venv python.
-    python = sys.executable
-
     proc = await asyncio.create_subprocess_exec(
-        python, "-m", "frontend.app",
+        *frontend_command(),
         env={
             **os.environ,
             "GRADIO_SERVER_PORT": str(FRONTEND_PORT),
             "VOICEFORGE_FRONTEND_PORT": str(FRONTEND_PORT),
+            # The backend is on a random port; tell the Gradio client where.
+            "VOICEFORGE_BACKEND_URL": f"http://{HOST}:{BACKEND_PORT}",
         },
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -120,6 +134,10 @@ async def serve() -> None:
 
 
 def main() -> None:
+    if FRONTEND_FLAG in sys.argv[1:]:
+        from frontend.app import main as frontend_main
+        frontend_main()
+        return
     asyncio.run(serve())
 
 
