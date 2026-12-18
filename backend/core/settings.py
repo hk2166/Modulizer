@@ -88,6 +88,43 @@ TEMP_DIR = DATA_DIR / "temp"
 MODELS_DIR = DATA_DIR / "models"      # models live in user data, not next to the exe
 
 TTS_MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
+
+
+def get_coqui_data_dir() -> Path:
+    """
+    Where Coqui TTS keeps downloaded models (its own folder, not ours).
+
+    Asks Coqui itself when it's installed; otherwise mirrors the rules of
+    TTS 0.22's `get_user_data_dir("tts")`: TTS_HOME, then XDG_DATA_HOME,
+    then the OS default (macOS ~/Library/Application Support, Windows
+    LOCALAPPDATA, Linux ~/.local/share), with "tts" appended.
+    """
+    try:
+        from TTS.utils.generic_utils import get_user_data_dir as _coqui_dir
+        return Path(_coqui_dir("tts"))
+    except Exception:
+        pass
+
+    import sys
+
+    tts_home = os.environ.get("TTS_HOME")
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if tts_home:
+        base = Path(tts_home).expanduser()
+    elif xdg_data:
+        base = Path(xdg_data).expanduser()
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path.home() / ".local" / "share"
+    return base / "tts"
+
+
+def get_xtts_model_dir() -> Path:
+    """Folder holding the downloaded XTTS v2 files (model.pth, vocab.json...)."""
+    return get_coqui_data_dir() / TTS_MODEL_NAME.replace("/", "--")
 TTS_OUTPUT_DIR = DATA_DIR / "exports"
 
 SCRIPTS_DIR = PROJECT_ROOT / "data" / "scripts"   # read-only app asset, stays in source tree

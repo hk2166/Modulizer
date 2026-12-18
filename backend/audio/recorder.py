@@ -99,19 +99,26 @@ def save_clip(project_id: str, audio_bytes: bytes, filename: str | None = None) 
 
 def delete_clip(project_id: str, clip_id: str) -> bool:
     """
-    Delete a clip from the project's raw directory (for re-recording).
+    Delete a clip (for re-recording), including its derived copies.
 
-    Returns True if deleted, False if it didn't exist.
+    The processed copy must go too: synthesis picks its reference clips from
+    processed/, so leaving it behind meant a deleted recording kept being
+    used as the voice. The cached synthesis-cleaned copy is removed as well.
+
+    Returns True if the raw clip existed, False otherwise.
     """
-    raw_dir = get_project_raw_dir(project_id)
-    clip_path = raw_dir / f"{clip_id}.wav"
+    project_dir = DATA_DIR / "projects" / project_id
+    clip_path = project_dir / "raw" / f"{clip_id}.wav"
 
-    if clip_path.exists():
-        clip_path.unlink()
-        logger.info(f"Clip deleted: project={project_id}, clip={clip_id}")
-        return True
+    if not clip_path.exists():
+        return False
 
-    return False
+    clip_path.unlink()
+    for derived in ("processed", "cleaned"):
+        (project_dir / derived / f"{clip_id}.wav").unlink(missing_ok=True)
+
+    logger.info(f"Clip deleted: project={project_id}, clip={clip_id}")
+    return True
 
 
 def list_clips(project_id: str) -> list[dict]:

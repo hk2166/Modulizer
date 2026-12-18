@@ -25,9 +25,9 @@ data/cache/
 data/temp/
 data/logs/
 data/exports/
-data/projects/*/processed/
-data/projects/*/checkpoints/
-data/projects/*/exports/
+# Project data is personal: voice recordings are biometric data that can be
+# used to clone the speaker. Never commit it.
+data/projects/
 
 # ── Models (downloaded at runtime, too large for git) ─────────
 models/
@@ -48,9 +48,8 @@ Thumbs.db
 .coverage
 htmlcov/
 
-# ── Generated audio (keep data/projects/*/raw/ for version control if desired)
+# ── Generated audio
 *.wav
-!data/projects/*/raw/*.wav
 
 TASKS.md
 DEBUG.md

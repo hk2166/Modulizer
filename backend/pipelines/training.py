@@ -1047,12 +1047,15 @@ def _find_checkpoints(run_dir: Path) -> tuple[Path | None, Path | None]:
     """
     Coqui writes checkpoints into a per-run subfolder of `run_dir`.
     `best_model.pth` is the lowest-loss snapshot; `checkpoint_*.pth` are
-    periodic saves. Return (best, latest).
+    periodic saves. Return (best, latest), each the most recently written
+    one: a resumed or repeated run leaves several run folders behind, and
+    the newest is the one that reflects the latest training.
     """
     if not run_dir.exists():
         return None, None
 
     best = None
+    best_mtime = -1.0
     latest = None
     latest_mtime = -1.0
 
@@ -1060,8 +1063,11 @@ def _find_checkpoints(run_dir: Path) -> tuple[Path | None, Path | None]:
     candidate_dirs = [run_dir] + [d for d in run_dir.iterdir() if d.is_dir()]
     for d in candidate_dirs:
         bm = d / "best_model.pth"
-        if bm.exists() and best is None:
-            best = bm
+        if bm.exists():
+            mt = bm.stat().st_mtime
+            if mt > best_mtime:
+                best_mtime = mt
+                best = bm
         for cp in d.glob("checkpoint_*.pth"):
             mt = cp.stat().st_mtime
             if mt > latest_mtime:

@@ -643,7 +643,30 @@ def on_delete_last_clip(project_id: str | None, clip_index: int, prompts: list):
 def on_start_training(project_id: str | None, language: str | None):
     """
     Build dataset then kick off training. Streams progress messages.
-    Yields (status_md, eta_label, preview_audio_path).
+    Yields (status_md, eta_label, preview_audio, training_job_id) — the job id
+    is stored in a gr.State so the "Stop training" button can cancel it.
+    """
+    job = {"id": None}
+    for status_md, eta_label, preview in _training_flow(project_id, language, job):
+        yield status_md, eta_label, preview, job["id"]
+
+
+def on_cancel_training(job_id: str | None):
+    """Ask the backend to stop the running training job (it saves progress)."""
+    if not job_id:
+        return "Training hasn't started yet — it can be stopped once it begins."
+    try:
+        client.cancel_job(job_id)
+    except client.BackendError as e:
+        return f"⚠️ {e}"
+    return "⏹️ Stopping training and saving your progress..."
+
+
+def _training_flow(project_id: str | None, language: str | None, job: dict):
+    """
+    The preprocess → dataset → train sequence behind on_start_training.
+    Yields (status_md, eta_label, preview_audio) and records the training
+    job id in job["id"] once training starts.
     """
     if not project_id:
         yield "No project selected.", "", None
@@ -709,27 +732,49 @@ def on_start_training(project_id: str | None, language: str | None):
         return
 
     job_id = train["job_id"]
+    job["id"] = job_id
     last_sample = None
+    last_shown = None
+    deadline = time.monotonic() + 6 * 3600
 
-    for msg, eta, sample in _poll_job(job_id, max_seconds=6 * 3600):
-        # Friendly progress copy that avoids ML jargon
-        friendly = _training_copy(msg)
-        eta_label = _format_eta(eta) if eta else ""
-
-        if sample and sample != last_sample:
-            last_sample = sample
-
-        if sample or (msg and "ready" in msg.lower()):
-            yield friendly, eta_label, last_sample
-        elif msg:
-            yield friendly, eta_label, None
-
-        # Detect completion
-        if msg and "ready" in msg.lower():
-            yield "🎉 Your Voice Profile is ready! Try it in the Generate tab.", "", last_sample
+    # Poll the job directly so the outcome comes from its status, not from
+    # guessing at message text. The preview is only re-sent when it changes:
+    # re-sending the same file would restart its autoplay every second.
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        try:
+            status = client.get_job(job_id)
+        except client.BackendError as e:
+            yield f"⚠️ {e}", "", gr.update()
             return
 
-    yield "⚠️ Training timed out. Check the logs.", "", last_sample
+        sample = status.get("validation_sample_path")
+        new_sample = bool(sample) and sample != last_sample
+        if new_sample:
+            last_sample = sample
+        preview = sample if new_sample else gr.update()
+
+        state = status.get("status")
+        if state == "completed":
+            yield "🎉 Your Voice Profile is ready! Try it in the Generate tab.", "", preview
+            return
+        if state == "cancelled":
+            yield (
+                "⏹️ Training stopped. Progress up to the last saved round is kept — "
+                "start training again to pick up where it left off."
+            ), "", preview
+            return
+        if state == "failed":
+            yield f"⚠️ {status.get('error') or 'Training stopped because of an error.'}", "", preview
+            return
+
+        eta = status.get("eta_seconds")
+        shown = (_training_copy(status.get("message") or ""), _format_eta(eta) if eta else "")
+        if shown != last_shown or new_sample:
+            last_shown = shown
+            yield shown[0], shown[1], preview
+
+    yield "⚠️ Training is taking much longer than expected. Check the logs.", "", gr.update()
 
 
 def _training_copy(backend_msg: str) -> str:
@@ -1177,7 +1222,14 @@ def build_app() -> gr.Blocks:
         ).then(
             fn=on_start_training,
             inputs=[project_id, profile_lang_confirm],
-            outputs=[train_status, train_eta, train_preview],
+            outputs=[train_status, train_eta, train_preview, train_job_id],
+        )
+
+        # Stop training — runs alongside the streaming training handler.
+        cancel_train_btn.click(
+            fn=on_cancel_training,
+            inputs=[train_job_id],
+            outputs=[train_status],
         )
 
         # Back to clone from profile screen (bottom of profile)
