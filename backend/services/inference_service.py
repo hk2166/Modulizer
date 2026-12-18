@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 from dataclasses import dataclass
 
@@ -10,6 +11,18 @@ from backend.core.settings import TTS_MODEL_NAME
 from backend.core.settings import runtime_config
 
 tts_model = None
+
+# One lock for every use of an XTTS model. FastAPI runs sync endpoints on a
+# thread pool, so without it two requests could load the model twice or run
+# inference on the same model (and the same GPU) at once. Synthesis requests
+# are therefore served one at a time. Re-entrant so a holder can load.
+_model_lock = threading.RLock()
+
+# Cache for the most recently used fine-tuned Voice Profile model, keyed by
+# checkpoint path + modification time (a retrain or resume invalidates it).
+_profile_model = None
+_profile_config = None
+_profile_key: tuple | None = None
 
 
 # ── Synthesis tuning parameters ───────────────────────────────────────────
@@ -65,17 +78,30 @@ _TOKEN_LIMIT = 380           # hard ceiling checked after sentence split
 
 
 def _get_vocab_path() -> str | None:
-    """Find the XTTS vocab.json already downloaded by the TTS singleton."""
-    try:
-        from TTS.utils.manage import ModelManager
-        manager = ModelManager()
-        model_path, _, _ = manager.download_model(
-            "tts_models/multilingual/multi-dataset/xtts_v2"
-        )
-        vocab = Path(model_path) / "vocab.json"
-        return str(vocab) if vocab.exists() else None
-    except Exception:
-        return None
+    """Find the XTTS vocab.json downloaded alongside the model (no network)."""
+    from backend.core.settings import get_xtts_model_dir
+
+    vocab = get_xtts_model_dir() / "vocab.json"
+    return str(vocab) if vocab.exists() else None
+
+
+_tokenizer = None
+_tokenizer_lock = threading.Lock()
+
+
+def _get_tokenizer():
+    """Build the XTTS tokenizer once and reuse it; None until vocab exists."""
+    global _tokenizer
+    if _tokenizer is not None:
+        return _tokenizer
+    with _tokenizer_lock:
+        if _tokenizer is None:
+            vocab = _get_vocab_path()
+            if vocab is None:
+                return None
+            from TTS.tts.layers.xtts.tokenizer import VoiceBpeTokenizer
+            _tokenizer = VoiceBpeTokenizer(vocab_file=vocab)
+    return _tokenizer
 
 
 def _split_text(text: str, language: str) -> list[str]:
@@ -91,10 +117,9 @@ def _split_text(text: str, language: str) -> list[str]:
     Returns a list of non-empty strings, each safe to pass to tts_to_file.
     """
     try:
-        from TTS.tts.layers.xtts.tokenizer import VoiceBpeTokenizer, split_sentence
+        from TTS.tts.layers.xtts.tokenizer import split_sentence
 
-        vocab = _get_vocab_path()
-        tokenizer = VoiceBpeTokenizer(vocab_file=vocab) if vocab else None
+        tokenizer = _get_tokenizer()
 
         def _token_count(s: str) -> int:
             if tokenizer is None:
@@ -302,10 +327,12 @@ def load_model() -> TTS:
     global tts_model
 
     if tts_model is None:
-        device = "cuda" if runtime_config.cuda_available else "cpu"
-        logger.info(f"Loading TTS model on device: {device}")
-        tts_model = TTS(model_name=TTS_MODEL_NAME).to(device)
-        logger.info("TTS model loaded successfully")
+        with _model_lock:
+            if tts_model is None:
+                device = "cuda" if runtime_config.cuda_available else "cpu"
+                logger.info(f"Loading TTS model on device: {device}")
+                tts_model = TTS(model_name=TTS_MODEL_NAME).to(device)
+                logger.info("TTS model loaded successfully")
 
     return tts_model
 
@@ -378,12 +405,13 @@ def generate_speech(
                 f"{', '.join(Path(r).name for r in refs)} "
                 f"({len(chunks)} chunk{'s' if len(chunks) != 1 else ''})"
             )
-            _synth_chunks(
-                model, chunks, output_file,
-                speaker_wav=[str(Path(r)) for r in refs],
-                language=language,
-                params=params,
-            )
+            with _model_lock:
+                _synth_chunks(
+                    model, chunks, output_file,
+                    speaker_wav=[str(Path(r)) for r in refs],
+                    language=language,
+                    params=params,
+                )
 
         else:
             # Fallback path — built-in speaker (useful for M0 smoke tests)
@@ -402,12 +430,13 @@ def generate_speech(
 
             chunks = _split_text(text, selected_language)
             logger.info(f"Built-in speaker synthesis: {len(chunks)} chunk(s)")
-            _synth_chunks(
-                model, chunks, output_file,
-                speaker=selected,
-                language=selected_language,
-                params=params,
-            )
+            with _model_lock:
+                _synth_chunks(
+                    model, chunks, output_file,
+                    speaker=selected,
+                    language=selected_language,
+                    params=params,
+                )
 
         logger.info(f"Speech generated successfully: {output_file}")
         return str(output_file.resolve())
@@ -417,6 +446,60 @@ def generate_speech(
     except Exception as e:
         logger.error(f"Speech generation failed: {e}")
         raise ValueError(f"Failed to generate speech: {e}") from e
+
+
+def cleaned_text(text: str, language: str) -> str:
+    """Apply the language's app-layer text normalization, if it has one."""
+    from backend.audio.text_cleaners import get_cleaners
+
+    cleaner = get_cleaners(language)
+    return cleaner(text) if cleaner else text
+
+
+def _load_profile_model(checkpoint_path: str, config_path: str):
+    """
+    Return (model, config) for a fine-tuned checkpoint, loading it only when
+    it isn't already the cached one. Loading XTTS from disk takes seconds and
+    ~2 GB of memory, so doing it per request was both slow and wasteful.
+
+    Only one Voice Profile model is kept: switching to another checkpoint
+    releases the previous one first. Call with _model_lock held.
+    """
+    global _profile_model, _profile_config, _profile_key
+
+    ckpt = Path(checkpoint_path).resolve()
+    key = (str(ckpt), ckpt.stat().st_mtime_ns, str(Path(config_path).resolve()))
+    if _profile_model is not None and _profile_key == key:
+        return _profile_model, _profile_config
+
+    # Drop the old model before loading the new one so both never sit in
+    # (GPU) memory together.
+    _profile_model = _profile_config = _profile_key = None
+    _free_cuda_cache()
+
+    from TTS.tts.configs.xtts_config import XttsConfig
+    from TTS.tts.models.xtts import Xtts
+
+    config = XttsConfig()
+    config.load_json(config_path)
+
+    device = "cuda" if runtime_config.cuda_available else "cpu"
+    model = Xtts.init_from_config(config)
+    model.load_checkpoint(config, checkpoint_path=str(ckpt), eval=True)
+    model.to(device)
+    logger.info(f"Voice Profile model loaded on {device}: {ckpt.name}")
+
+    _profile_model, _profile_config, _profile_key = model, config, key
+    return model, config
+
+
+def _free_cuda_cache() -> None:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def generate_speech_from_checkpoint(
@@ -452,12 +535,6 @@ def generate_speech_from_checkpoint(
     """
     try:
         from pathlib import Path as _Path
-        from TTS.tts.configs.xtts_config import XttsConfig
-        from TTS.tts.models.xtts import Xtts
-        import torch
-
-        from backend.audio.text_cleaners import get_cleaners
-
         refs = [speaker_wav] if isinstance(speaker_wav, str) else list(speaker_wav)
         for r in refs:
             if not _Path(r).exists():
@@ -466,64 +543,53 @@ def generate_speech_from_checkpoint(
         out = _Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        # Load config from the training run directory.
-        config = XttsConfig()
-        config.load_json(config_path)
-
-        # Load the model from the fine-tuned checkpoint.
-        device = "cuda" if runtime_config.cuda_available else "cpu"
-        model = Xtts.init_from_config(config)
-        model.load_checkpoint(config, checkpoint_path=checkpoint_path, eval=True)
-        model.to(device)
-
-        logger.info(
-            f"Voice Profile synthesis: checkpoint={_Path(checkpoint_path).name}, "
-            f"refs={', '.join(_Path(r).name for r in refs)}"
-        )
-
-        # Apply text normalization same as the base-model path.
-        cleaner = get_cleaners(language)
-        if cleaner:
-            text = cleaner(text)
-
-        # Compute conditioning latents from the reference clip(s). Use the
-        # run config's conditioning settings — the method's own defaults
-        # (gpt_cond_len=6) condition on far less audio than the config
-        # (12 s+) and audibly weaken the cloned identity.
-        gpt_cond_latent, speaker_embedding = model.get_conditioning_latents(
-            audio_path=[str(r) for r in refs],
-            gpt_cond_len=getattr(config, "gpt_cond_len", 12),
-            gpt_cond_chunk_len=getattr(config, "gpt_cond_chunk_len", 4),
-            max_ref_length=getattr(config, "max_ref_len", 10),
-            sound_norm_refs=getattr(config, "sound_norm_refs", False),
-        )
-
-        # Inference — chunked, same as the base-model path, so long text
-        # doesn't blow past XTTS's 400-token-per-call limit.
         params = params or SynthesisParams()
-        chunks = _split_text(text, language)
-        segments = []
-        for chunk in chunks:
-            out_dict = model.inference(
-                text=chunk,
-                language=language,
-                gpt_cond_latent=gpt_cond_latent,
-                speaker_embedding=speaker_embedding,
-                temperature=params.temperature,
-                length_penalty=params.length_penalty,
-                repetition_penalty=params.repetition_penalty,
-                top_k=params.top_k,
-                top_p=params.top_p,
-                speed=params.speed,
+        chunks = _split_text(cleaned_text(text, language), language)
+
+        with _model_lock:
+            model, config = _load_profile_model(checkpoint_path, config_path)
+
+            logger.info(
+                f"Voice Profile synthesis: checkpoint={_Path(checkpoint_path).name}, "
+                f"refs={', '.join(_Path(r).name for r in refs)}"
             )
-            wav = out_dict.get("wav")
-            if wav is None:
-                wav = out_dict.get("audio")
-            if wav is None:
-                raise ValueError("Model returned no audio data.")
-            if hasattr(wav, "detach"):  # torch tensor → numpy
-                wav = wav.detach().cpu().numpy()
-            segments.append(np.asarray(wav, dtype=np.float32))
+
+            # Compute conditioning latents from the reference clip(s). Use the
+            # run config's conditioning settings — the method's own defaults
+            # (gpt_cond_len=6) condition on far less audio than the config
+            # (12 s+) and audibly weaken the cloned identity.
+            gpt_cond_latent, speaker_embedding = model.get_conditioning_latents(
+                audio_path=[str(r) for r in refs],
+                gpt_cond_len=getattr(config, "gpt_cond_len", 12),
+                gpt_cond_chunk_len=getattr(config, "gpt_cond_chunk_len", 4),
+                max_ref_length=getattr(config, "max_ref_len", 10),
+                sound_norm_refs=getattr(config, "sound_norm_refs", False),
+            )
+
+            # Inference — chunked, same as the base-model path, so long text
+            # doesn't blow past XTTS's 400-token-per-call limit.
+            segments = []
+            for chunk in chunks:
+                out_dict = model.inference(
+                    text=chunk,
+                    language=language,
+                    gpt_cond_latent=gpt_cond_latent,
+                    speaker_embedding=speaker_embedding,
+                    temperature=params.temperature,
+                    length_penalty=params.length_penalty,
+                    repetition_penalty=params.repetition_penalty,
+                    top_k=params.top_k,
+                    top_p=params.top_p,
+                    speed=params.speed,
+                )
+                wav = out_dict.get("wav")
+                if wav is None:
+                    wav = out_dict.get("audio")
+                if wav is None:
+                    raise ValueError("Model returned no audio data.")
+                if hasattr(wav, "detach"):  # torch tensor → numpy
+                    wav = wav.detach().cpu().numpy()
+                segments.append(np.asarray(wav, dtype=np.float32))
 
         sample_rate = config.audio.output_sample_rate
         combined = _join_segments(segments, sample_rate)

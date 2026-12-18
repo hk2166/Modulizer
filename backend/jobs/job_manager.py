@@ -1,12 +1,27 @@
+import threading
+
 from backend.jobs.job import Job
 from backend.jobs.job_status import JobStatus
 
 from backend.core.logger import logger
 
 
+_TERMINAL = (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
+
+
 class JobManager:
+    """
+    In-memory job registry. Workers run on background threads while the API
+    reads and cancels from request threads, so status changes take a lock.
+
+    Once a job is CANCELLED it stays CANCELLED: a worker that finishes
+    winding down afterwards may still attach its result (training keeps the
+    checkpoint it saved) or error, but can't flip the status back.
+    """
+
     def __init__(self):
         self.jobs = {}
+        self._lock = threading.Lock()
 
     def create_job(self, job_type: str):
         job = Job(type=job_type)
@@ -20,24 +35,35 @@ class JobManager:
     def start_job(self, job_id: str):
         job = self.jobs[job_id]
 
-        job.status = JobStatus.RUNNING
+        with self._lock:
+            if job.status == JobStatus.CANCELLED:
+                return
+            job.status = JobStatus.RUNNING
 
         logger.info(f"Started job {job.id}")
 
     def complete_job(self, job_id: str, result=None):
         job = self.jobs[job_id]
 
-        job.status = JobStatus.COMPLETED
-        job.progress = 100
-        job.result = result
+        with self._lock:
+            job.result = result
+            if job.status == JobStatus.CANCELLED:
+                logger.info(f"Job {job.id} finished after cancellation; kept as cancelled")
+                return
+            job.status = JobStatus.COMPLETED
+            job.progress = 100
 
         logger.info(f"Completed job {job.id}")
 
     def fail_job(self, job_id: str, error: str):
         job = self.jobs[job_id]
 
-        job.status = JobStatus.FAILED
-        job.error = error
+        with self._lock:
+            job.error = error
+            if job.status == JobStatus.CANCELLED:
+                logger.warning(f"Job {job.id} errored while cancelling: {error}")
+                return
+            job.status = JobStatus.FAILED
 
         logger.error(f"Job failed {job.id}: {error}")
 
@@ -73,9 +99,10 @@ class JobManager:
         job = self.jobs.get(job_id)
         if job is None:
             return False
-        if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
-            return False
-        job.status = JobStatus.CANCELLED
+        with self._lock:
+            if job.status in _TERMINAL:
+                return False
+            job.status = JobStatus.CANCELLED
         logger.info(f"Job {job.id} marked as cancelled")
         return True
 

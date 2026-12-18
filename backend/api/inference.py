@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from fastapi import APIRouter
 from pydantic import BaseModel
 
@@ -16,7 +18,9 @@ class TTSRequest(BaseModel):
 
 @router.post("/tts")
 def tts(req: TTSRequest):
-    output_path = str(TTS_OUTPUT_DIR / "output.wav")
+    # Unique name per request: a fixed output.wav let concurrent calls
+    # overwrite each other's audio.
+    output_path = str(TTS_OUTPUT_DIR / f"tts_{uuid4().hex}.wav")
 
     result_path = generate_speech(
         text=req.text,

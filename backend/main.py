@@ -64,15 +64,10 @@ def models_status():
         xtts_ready: whether XTTS v2 model.pth exists.
         whisper_ready: whether faster-whisper base model exists.
     """
-    from pathlib import Path
-    from backend.core.settings import MODELS_DIR
+    from backend.core.settings import MODELS_DIR, get_xtts_model_dir
 
-    # XTTS v2 — Coqui stores models in ~/.local/share/tts/<slug>/
-    xtts_dir = (
-        Path.home()
-        / ".local/share/tts"
-        / "tts_models--multilingual--multi-dataset--xtts_v2"
-    )
+    # XTTS v2 lives in Coqui's own data folder, which differs per OS.
+    xtts_dir = get_xtts_model_dir()
     # model.pth is the main weight file; its presence means the download finished.
     xtts_ready = (xtts_dir / "model.pth").exists()
 
